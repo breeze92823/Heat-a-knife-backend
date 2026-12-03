@@ -3,7 +3,7 @@ import type { ColyseusTestServer } from "@colyseus/testing";
 
 import type appConfig from "../src/app.config.js";
 import { WorldState } from "../src/rooms/schema/WorldState.js";
-import { AVATAR_MAX_LEN, POSE_BOUNDS, PRESENCE_PETS_MAX } from "../src/constants.js";
+import { AVATAR_MAX_LEN, POSE_BOUNDS, PRESENCE_PETS_MAX, SLICE_DEPTH_MAX } from "../src/constants.js";
 import { sleep } from "./fakePlayers.js";
 import { testServer } from "./server.js";
 
@@ -54,5 +54,22 @@ describe("presence", () => {
     const seen = (b.state as any).players.get(a.sessionId);
     assert.strictEqual(seen.trail, "white");
     assert.strictEqual(seen.x, POSE_BOUNDS.xyz);
+  });
+
+  it("relays slices, bounded and rate-limited", async () => {
+    const room = await colyseus.createRoom<WorldState>("world", {});
+    const a = await colyseus.connectTo(room, { userId: "guest-a" });
+    const b = await colyseus.connectTo(room, { userId: "guest-b" });
+    await sleep(50);
+    a.send("slice", { depth: "deep" });
+    await sleep(50);
+    const p = room.state.players.get(a.sessionId)!;
+    assert.strictEqual(p.sliceSeq, 0, "a non-number is ignored");
+    a.send("slice", { depth: 1e6 });
+    a.send("slice", { depth: 3 }); // too soon after the last one
+    await sleep(100);
+    assert.deepStrictEqual([p.sliceDepth, p.sliceSeq], [SLICE_DEPTH_MAX, 1]);
+    const seen = (b.state as any).players.get(a.sessionId);
+    assert.deepStrictEqual([seen.sliceDepth, seen.sliceSeq], [SLICE_DEPTH_MAX, 1]);
   });
 });

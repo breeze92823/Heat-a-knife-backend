@@ -14,6 +14,10 @@ export const PFP_MAX_LEN = 512;
 export const AVATAR_MAX_LEN = 3000;
 export const PRESENCE_PETS_MAX = 8;
 export const POSE_BOUNDS = { xyz: 5000, speed: 2000 };
+// `slice` { depth }: layers cut (the client's LAYERS has 20; a rare slice goes deeper), and the
+// shortest gap between two relayed slices of one player (a dive lasts ~5 s).
+export const SLICE_DEPTH_MAX = 64;
+export const SLICE_MIN_GAP_MS = 1000;
 
 // Colyseus drops the whole connection for a WebSocket message above this (default 4 KB).
 export const MAX_PAYLOAD_BYTES = 128 * 1024;

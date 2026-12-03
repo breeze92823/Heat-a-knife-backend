@@ -1,10 +1,10 @@
 import { Room, Client, CloseCode } from "colyseus";
 import { WorldState, PlayerState } from "./schema/WorldState.js";
-import { AD_POTIONS, AD_REWARDS, DAILY_DAYS, DEDICATED_SECONDS, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, SERVER_TIME_EVERY_MS, TOKEN_MAX } from "../constants.js";
+import { AD_POTIONS, AD_REWARDS, DAILY_DAYS, DEDICATED_SECONDS, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, SLICE_MIN_GAP_MS, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, SERVER_TIME_EVERY_MS, TOKEN_MAX } from "../constants.js";
 import { getPlayers, type PlayerDoc } from "../db.js";
 import { isId, sanitizeProgress } from "../sanitize.js";
 import { claimDaily, dailyFields, dailyView, readDaily, rollDaily, type DailyState } from "../daily.js";
-import { applyAvatar, applyEmote, applyLoadout, applyPose } from "../presence.js";
+import { applyAvatar, applyEmote, applyLoadout, applyPose, applySlice } from "../presence.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
 import { verifyAdReward, verifyToken, type Identity } from "../boxity.js";
 import { awardBadge, flushScores, flushStats, forgetBadges, loadBadges, queueScores, queueStats } from "../reporting.js";
@@ -54,6 +54,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   // sessionIds whose current identity's save has been read: only these may write. A save sent
   // before the load answered would overwrite the stored progress with a fresh player's defaults.
   private loaded = new Set<string>();
+  private sliceAt = new Map<string, number>(); // sessionId -> epoch ms of the last relayed slice
   // sessionId -> Daily Reward state (daily.ts), read with the save. Guests and serverless sessions
   // keep theirs here only (like the rest of their progress, it lasts the session).
   private dailies = new Map<string, DailyState>();
@@ -157,6 +158,13 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       const p = this.state.players.get(client.sessionId);
       if (p) applyEmote(p, msg);
     },
+    // A slice: the others play this player's dive into the stack. At most one per SLICE_MIN_GAP_MS.
+    slice: (client: Client, msg: unknown) => {
+      const p = this.state.players.get(client.sessionId);
+      const now = Date.now();
+      if (!p || now - (this.sliceAt.get(client.sessionId) ?? 0) < SLICE_MIN_GAP_MS) return;
+      if (applySlice(p, msg)) this.sliceAt.set(client.sessionId, now);
+    },
     // Re-states identity after a login/logout that happens AFTER join (a guest who signs in
     // mid-session). The server answers with progress/noProgress for the new identity.
     identify: (client: Client, msg: { username?: string; userId?: string; pfp?: string; token?: unknown }) => {
@@ -251,6 +259,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.userIds.delete(sessionId);
     this.claims.delete(sessionId);
     this.loaded.delete(sessionId);
+    this.sliceAt.delete(sessionId);
     this.dailies.delete(sessionId);
   }
 

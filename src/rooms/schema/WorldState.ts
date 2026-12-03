@@ -8,7 +8,7 @@ export const PlayerState = schema(
     signedIn: t.boolean().default(false), // has a Bloxity id: only signed-in players are saved
     pfp: t.string().default(""), // Bloxity profile picture URL ("" = none), for the others to draw
     boxityId: t.string().default(""), // verified account id ("" = guest): chat bubbles match on it
-    // Presence (presence.ts, `pose` / `loadout` / `setAvatar` / `emote`): what the others draw.
+    // Presence (presence.ts, `pose` / `loadout` / `setAvatar` / `emote` / `slice`): what the others draw.
     x: t.float64().default(0), // feet position
     y: t.float64().default(0),
     z: t.float64().default(0),
@@ -20,6 +20,8 @@ export const PlayerState = schema(
     avatar: t.string().default(""), // Bloxity look JSON, "" = default
     emote: t.string().default(""), // Boxity emote id playing, "" = none
     emoteSeq: t.uint16().default(0),
+    sliceDepth: t.uint8().default(0), // layers the latest slice cut (`slice`)
+    sliceSeq: t.uint16().default(0), // moves on every slice: the others play the dive once per step
   },
   "PlayerState",
 );

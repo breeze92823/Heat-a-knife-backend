@@ -1,4 +1,4 @@
-import { AVATAR_MAX_LEN, ID_PATTERN, POSE_BOUNDS, PRESENCE_PETS_MAX } from "./constants.js";
+import { AVATAR_MAX_LEN, ID_PATTERN, POSE_BOUNDS, PRESENCE_PETS_MAX, SLICE_DEPTH_MAX } from "./constants.js";
 import type { PlayerState } from "./rooms/schema/WorldState.js";
 
 // Presence: what the other clients need to draw a player in the world (client remotePlayers.js).
@@ -47,4 +47,14 @@ export function applyEmote(p: PlayerState, msg: unknown): void {
   if (id !== "" && !isId(id)) return;
   p.emote = id as string;
   p.emoteSeq = (p.emoteSeq + 1) % 65536;
+}
+
+// `slice` { depth }: the sender started a slice (its dive into the stack) cutting `depth` layers.
+// `sliceSeq` moves on every accepted slice so the others play it once. Returns whether it counted.
+export function applySlice(p: PlayerState, msg: unknown): boolean {
+  const d = (msg as { depth?: unknown })?.depth;
+  if (!finite(d)) return false;
+  p.sliceDepth = clamp(Math.round(d), 0, SLICE_DEPTH_MAX);
+  p.sliceSeq = (p.sliceSeq + 1) % 65536;
+  return true;
 }

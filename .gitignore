@@ -10,6 +10,9 @@ dist/
 .env.*
 !.env.example
 
+# Local development saves (src/filestore.ts)
+data/
+
 # Logs
 logs/
 *.log

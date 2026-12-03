@@ -1,12 +1,28 @@
 import { Room, Client, CloseCode } from "colyseus";
 import { WorldState, PlayerState } from "./schema/WorldState.js";
-import { DISTANCE_MAX, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS } from "../constants.js";
+import { AD_POTIONS, AD_REWARDS, DAILY_DAYS, DEDICATED_SECONDS, GUEST_ID_PREFIX, LEADERBOARD_EVERY_MS, NAME_MAX, PFP_MAX_LEN, RECONNECT_SECONDS, ROOM_MAX_CLIENTS, SERVER_TIME_EVERY_MS, TOKEN_MAX } from "../constants.js";
 import { getPlayers, type PlayerDoc } from "../db.js";
-import { sanitizeProgress } from "../sanitize.js";
-import { accrue, rollWedge, spinStateFrom, type SpinState } from "../spin.js";
+import { isId, sanitizeProgress } from "../sanitize.js";
 import { claimDaily, dailyFields, dailyView, readDaily, rollDaily, type DailyState } from "../daily.js";
-import { applyAvatar, applyLoadout, applyPose } from "../presence.js";
+import { applyAvatar, applyEmote, applyLoadout, applyPose } from "../presence.js";
 import { ranksOf, topBoards } from "../leaderboard.js";
+import { verifyAdReward, verifyToken, type Identity } from "../boxity.js";
+import { awardBadge, flushScores, flushStats, forgetBadges, loadBadges, queueScores, queueStats } from "../reporting.js";
+
+// Whether a saved document holds game progress (not only fields the server writes itself).
+const hasProgress = (d: PlayerDoc) => d.trophies !== undefined || d.playtime !== undefined || d.heat !== undefined;
+
+const sanitizeToken = (raw: unknown) => (typeof raw === "string" && raw.length <= TOKEN_MAX ? raw : "");
+
+// What the server counts itself for a signed-in session (ribbons and stats).
+interface Tally {
+  userId: string;
+  serverSeconds: number;
+  dailyTotal: number;
+  adsWatched: number;
+  loyal: boolean; // claimed the last daily day
+  since: number; // epoch ms the uncounted time starts
+}
 
 function sanitizeName(raw: unknown): string {
   return typeof raw === "string" ? raw.slice(0, NAME_MAX) : "";
@@ -17,7 +33,8 @@ function sanitizePfp(raw: unknown): string {
 }
 
 /**
- * Room every client joins via `client.joinOrCreate("world", { userId, username })`. Loads and
+ * Room every client joins via `client.joinOrCreate("world", { userId, username, token })`. The
+ * account is whoever Boxity says the token belongs to (boxity.ts); `userId` is never trusted. Loads and
  * saves each signed-in player's progress (MongoDB, see db.ts) -- the client keeps no save of its
  * own, so this is the only place progress lives. The game is client-authoritative: no gameplay
  * rules live here, saves are only bounded (sanitize.ts). Full rooms spill into a fresh one
@@ -27,24 +44,23 @@ export class WorldRoom extends Room<{ state: WorldState }> {
   state = new WorldState();
   maxClients = ROOM_MAX_CLIENTS;
 
-  // sessionId -> user id (Bloxity id). Deliberately NOT part of WorldState: it only gates this
-  // room's own Mongo reads/writes. Guests have no entry.
+  // sessionId -> verified user id (Bloxity id): gates this room's Mongo reads/writes. Guests have
+  // no entry.
   userIds = new Map<string, string>();
 
-  // sessionIds that already got a progress/noProgress answer for their current identity.
-  private identified = new Set<string>();
+  // sessionId -> the identity claim last acted on, and a counter that drops stale verifications.
+  private claims = new Map<string, { id: string; seq: number }>();
+  private tallies = new Map<string, Tally>();
   // sessionIds whose current identity's save has been read: only these may write. A save sent
   // before the load answered would overwrite the stored progress with a fresh player's defaults.
   private loaded = new Set<string>();
-  // sessionId -> Spin wheel state (spin.ts), set once the session's save has been read. Kept for
-  // guests and serverless sessions too (it then lasts the connection).
-  private spinStates = new Map<string, SpinState>();
   // sessionId -> Daily Reward state (daily.ts), read with the save. Guests and serverless sessions
   // keep theirs here only (like the rest of their progress, it lasts the session).
   private dailies = new Map<string, DailyState>();
 
   messages = {
     // Debounced push of the client's whole progress. Upserts, so a first save creates the document.
+    // Answers `saved` { saveId, ok }: the client sends it again until it is stored.
     saveProgress: async (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
       const patch = sanitizeProgress(msg);
@@ -52,23 +68,28 @@ export class WorldRoom extends Room<{ state: WorldState }> {
 
       const userId = this.userIds.get(client.sessionId);
       if (!userId) return;
+      const raw = (msg as { saveId?: unknown }).saveId;
+      const saveId = isId(raw) ? raw : "";
       const players = getPlayers();
-      if (!players) return; // Mongo unset/unreachable -- degrade silently
-      // The personal best only ever goes up ($max), so a stale or replayed save can't lower it.
-      const { bestDistance, ...rest } = patch;
+      if (!players) return client.send("saved", { saveId, ok: false }); // Mongo unset/unreachable
+      // The all-time best heat only ever goes up ($max), so a stale or replayed save can't lower it.
+      const { bestHeat, ...rest } = patch;
       try {
         await players.updateOne(
           { _id: userId },
           {
             // Display name comes from this connection's own PlayerState, not `msg`.
-            $set: { ...rest, username: p.username || "Player", updatedAt: new Date() },
-            ...(bestDistance !== undefined && { $max: { bestDistance } }),
+            $set: { ...rest, saveId, username: p.username || "Player", updatedAt: new Date() },
+            ...(bestHeat !== undefined && { $max: { bestHeat } }),
             $setOnInsert: { version: 1 },
           },
           { upsert: true },
         );
+        client.send("saved", { saveId, ok: true });
+        queueScores(userId, patch);
       } catch (err) {
         console.warn("[WorldRoom] saveProgress failed", err);
+        client.send("saved", { saveId, ok: false });
       }
     },
     // Claims Daily Reward day `msg.day` (0-based). The server decides: answers `dailyResult`
@@ -84,6 +105,12 @@ export class WorldRoom extends Room<{ state: WorldState }> {
         return client.send("dailyResult", { ok: false, day, reason: "save", ...dailyView(s) });
       }
       client.send("dailyResult", { ok: true, day, ...dailyView(s) });
+      const tally = this.tallies.get(client.sessionId);
+      if (tally) {
+        tally.dailyTotal++;
+        if (day === DAILY_DAYS - 1) tally.loyal = true;
+        await this.saveTally(tally);
+      }
     },
     // The client's countdown reached the next UTC day: unlock it (server clock) and answer `daily`.
     dailyRefresh: (client: Client) => {
@@ -92,30 +119,27 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       if (rollDaily(s)) void this.saveDaily(client.sessionId, s);
       client.send("daily", dailyView(s));
     },
-    // Spin wheel: uses one spin and rolls the prize here, so the client can't choose it. Answers
-    // `spinResult` { ok, id (SPIN_WEDGES id), spins, nextAt, serverTime } or { ok: false, reason }.
-    spin: async (client: Client) => {
-      const s = this.spinStates.get(client.sessionId);
-      if (!s) return client.send("spinResult", { ok: false, reason: "loading" });
-      const now = Date.now();
-      accrue(s, now);
-      if (s.spins < 1) return client.send("spinResult", { ok: false, reason: "none", ...this.spinView(s, now) });
-      s.spins--;
-      accrue(s, now); // dropping below the cap starts the free-spin clock
-      const wedge = rollWedge();
-      client.send("spinResult", { ok: true, id: wedge.id, ...this.spinView(s, now) });
-      await this.saveSpins(client.sessionId, s);
+    // A rewarded ad finished: { rewardToken, reward (AD_REWARDS), requestId }. Granted only for a
+    // token Boxity confirms; the server picks the potion. Answers `adRewardResult`.
+    adReward: async (client: Client, msg: { rewardToken?: unknown; reward?: unknown; requestId?: unknown }) => {
+      const reward = AD_REWARDS.find((r) => r === msg?.reward);
+      const token = sanitizeToken(msg?.rewardToken);
+      const requestId = msg?.requestId;
+      const refuse = (): void => void client.send("adRewardResult", { ok: false, requestId });
+      if (!reward || !token || !this.loaded.has(client.sessionId)) return refuse();
+      const userId = this.userIds.get(client.sessionId);
+      const v = await verifyAdReward(token);
+      // A token earned by someone else, or for the other button, buys nothing.
+      if (!v.valid || (v.userId && userId && v.userId !== userId) || (v.placement && v.placement !== reward)) return refuse();
+      const potion = reward === "free-potion" ? AD_POTIONS[Math.floor(Math.random() * AD_POTIONS.length)] : undefined;
+      client.send("adRewardResult", { ok: true, requestId, reward, potion });
+      const tally = this.tallies.get(client.sessionId);
+      if (tally) {
+        tally.adsWatched++;
+        await this.saveTally(tally);
+      }
     },
-    // The sender's race, relayed through the roster so everyone draws them on the distance bar and
-    // podium: { racing, distance (studs this race) }, a few times a second while racing.
-    race: (client: Client, msg: { racing?: unknown; distance?: unknown }) => {
-      const p = this.state.players.get(client.sessionId);
-      if (!p) return;
-      p.racing = msg?.racing === true;
-      const d = msg?.distance;
-      p.distance = p.racing && typeof d === "number" && Number.isFinite(d) ? Math.min(DISTANCE_MAX, Math.max(0, d)) : 0;
-    },
-    // Presence (presence.ts): the sender's pose ~10x/s, its equipped gear and its Bloxity look,
+    // Presence (presence.ts): the sender's pose ~10x/s, its equipped gear, Bloxity look and emotes,
     // relayed through the roster so everyone draws them in the world (client remotePlayers.js).
     pose: (client: Client, msg: unknown) => {
       const p = this.state.players.get(client.sessionId);
@@ -129,14 +153,21 @@ export class WorldRoom extends Room<{ state: WorldState }> {
       const p = this.state.players.get(client.sessionId);
       if (p) applyAvatar(p, msg);
     },
+    emote: (client: Client, msg: unknown) => {
+      const p = this.state.players.get(client.sessionId);
+      if (p) applyEmote(p, msg);
+    },
     // Re-states identity after a login/logout that happens AFTER join (a guest who signs in
     // mid-session). The server answers with progress/noProgress for the new identity.
-    identify: (client: Client, msg: { username?: string; userId?: string; pfp?: string }) => {
+    identify: (client: Client, msg: { username?: string; userId?: string; pfp?: string; token?: unknown }) => {
       const p = this.state.players.get(client.sessionId);
       if (!p) return;
-      if (typeof msg?.username === "string") p.username = sanitizeName(msg.username);
-      if (typeof msg?.pfp === "string") p.pfp = sanitizePfp(msg.pfp);
-      if (typeof msg?.userId === "string") this.setUserId(client, p, msg.userId);
+      // A verified account's name and picture come from Boxity, not from this message.
+      if (!p.signedIn || typeof msg?.userId === "string") {
+        if (typeof msg?.username === "string") p.username = sanitizeName(msg.username);
+        if (typeof msg?.pfp === "string") p.pfp = sanitizePfp(msg.pfp);
+      }
+      if (typeof msg?.userId === "string") void this.identifyAs(client, p, msg.userId, sanitizeToken(msg.token));
     },
   };
 
@@ -146,9 +177,17 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     this.clock.setInterval(() => {
       for (const c of this.clients) void this.sendLeaderboard(c);
     }, LEADERBOARD_EVERY_MS);
+    this.clock.setInterval(() => {
+      for (const t of this.tallies.values()) void this.saveTally(t);
+    }, SERVER_TIME_EVERY_MS);
   }
 
-  // `leaderboard` { boards: { rebirths|trophies|energy|playtime: [{ name, value }] }, ranks: { stat: n | null } }.
+  // The room is closing (also on a server drain): send what is still queued.
+  async onDispose() {
+    await Promise.all([flushScores(), flushStats()]);
+  }
+
+  // `leaderboard` { boards: { rebirths|totalTrophies|bestHeat|playtime: [{ name, value }] }, ranks: { stat: n | null } }.
   private async sendLeaderboard(client: Client) {
     const userId = this.userIds.get(client.sessionId) ?? "";
     const [boards, ranks] = await Promise.all([topBoards(), ranksOf(userId)]);
@@ -160,7 +199,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }
   }
 
-  onJoin(client: Client, options?: { username?: string; userId?: string; pfp?: string; pose?: unknown; loadout?: unknown; avatar?: string }) {
+  onJoin(client: Client, options?: { username?: string; userId?: string; pfp?: string; token?: unknown; pose?: unknown; loadout?: unknown; avatar?: string }) {
     const p = new PlayerState();
     p.username = sanitizeName(options?.username);
     p.pfp = sanitizePfp(options?.pfp);
@@ -169,7 +208,7 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     applyLoadout(p, options?.loadout);
     applyAvatar(p, options);
     this.state.players.set(client.sessionId, p);
-    this.setUserId(client, p, typeof options?.userId === "string" ? options.userId : "");
+    void this.identifyAs(client, p, typeof options?.userId === "string" ? options.userId : "", sanitizeToken(options?.token));
   }
 
   // A deliberate `room.leave()` closes with CONSENTED -- drop the player at once. Anything
@@ -202,32 +241,17 @@ export class WorldRoom extends Room<{ state: WorldState }> {
 
   // Drops a session's per-connection bookkeeping.
   private forgetSession(sessionId: string) {
+    const tally = this.tallies.get(sessionId);
+    if (tally) {
+      void this.saveTally(tally);
+      this.tallies.delete(sessionId);
+      forgetBadges(tally.userId);
+    }
     this.state.players.delete(sessionId);
     this.userIds.delete(sessionId);
-    this.identified.delete(sessionId);
+    this.claims.delete(sessionId);
     this.loaded.delete(sessionId);
     this.dailies.delete(sessionId);
-    this.spinStates.delete(sessionId);
-  }
-
-  private spinView(s: SpinState, now: number) {
-    return { spins: s.spins, nextAt: s.nextAt, serverTime: now };
-  }
-
-  // The spin fields go straight to Mongo (saveProgress never carries them).
-  private async saveSpins(sessionId: string, s: SpinState) {
-    const userId = this.userIds.get(sessionId);
-    const players = getPlayers();
-    if (!userId || !players) return;
-    try {
-      await players.updateOne(
-        { _id: userId },
-        { $set: { spins: s.spins, spinAt: s.nextAt, updatedAt: new Date() }, $setOnInsert: { version: 1 } },
-        { upsert: true },
-      );
-    } catch (err) {
-      console.warn("[WorldRoom] saveSpins failed", err);
-    }
   }
 
   // Stores a session's Daily Reward state. True when stored, or when there is nowhere to store it
@@ -249,78 +273,147 @@ export class WorldRoom extends Room<{ state: WorldState }> {
     }
   }
 
-  // Client-trusted Bloxity user id (guest ids are dropped, see GUEST_ID_PREFIX). A forged id can
-  // only read/overwrite the SENDER's own save (there is no cross-player read in `saveProgress`).
-  // Called from both onJoin and `identify`; answers with progress / noProgress / serverError.
-  private setUserId(client: Client, p: PlayerState, raw: string) {
-    let userId = raw.slice(0, 128);
-    // Guests (client-made `guest-...` ids) get no identity: nothing is loaded or saved for them.
-    if (userId.startsWith(GUEST_ID_PREFIX)) userId = "";
-    const prev = this.userIds.get(client.sessionId) || "";
-    // No change (e.g. a username-only identify) -- but the very first call must still answer.
-    if (userId === prev && this.identified.has(client.sessionId)) return;
-    this.identified.add(client.sessionId);
-    this.loaded.delete(client.sessionId); // no writes until the new identity's save is read
-    this.spinStates.delete(client.sessionId); // nor spins
-    p.signedIn = !!userId;
+  // Adds the time since the last count, stores the server's own counters and checks the ribbons.
+  private async saveTally(t: Tally) {
+    const now = Date.now();
+    t.serverSeconds += (now - t.since) / 1000;
+    t.since = now;
+    const { userId, serverSeconds, dailyTotal, adsWatched } = t;
+    queueStats(userId, t);
+    void awardBadge(userId, "welcome");
+    if (serverSeconds >= DEDICATED_SECONDS) void awardBadge(userId, "dedicated");
+    if (t.loyal) void awardBadge(userId, "loyal");
+    const players = getPlayers();
+    if (!players) return;
+    try {
+      await players.updateOne(
+        { _id: userId },
+        { $set: { serverSeconds, dailyTotal, adsWatched }, $setOnInsert: { version: 1, updatedAt: new Date() } },
+        { upsert: true },
+      );
+    } catch (err) {
+      console.warn("[WorldRoom] saveTally failed", err);
+    }
+  }
 
-    if (userId) {
-      // Evict any OTHER live session already claiming this account, so one account never has
-      // two racing Mongo writers (a crashed tab lingers up to RECONNECT_SECONDS via
-      // allowReconnection in onLeave).
-      for (const [sid, uid] of this.userIds) {
-        if (sid === client.sessionId || uid !== userId) continue;
-        this.forgetSession(sid);
-        const stale = this.clients.find((c) => c.sessionId === sid);
+  // Who a session is: nobody (a guest), or the account Boxity says its token belongs to. A claimed
+  // account that cannot be verified gets `serverError` and nothing is read or written for it.
+  // Called from both onJoin and `identify`; answers with progress / noProgress / serverError.
+  private async identifyAs(client: Client, p: PlayerState, rawId: string, token: string): Promise<void> {
+    const sid = client.sessionId;
+    const claimed = rawId && !rawId.startsWith(GUEST_ID_PREFIX) ? rawId.slice(0, 128) : "";
+    const last = this.claims.get(sid);
+    if (last && last.id === claimed) return; // no change
+    const claim = { id: claimed, seq: (last?.seq ?? 0) + 1 };
+    this.claims.set(sid, claim);
+
+    // The previous identity is gone at once: nothing more is written for it.
+    const tally = this.tallies.get(sid);
+    if (tally) {
+      void this.saveTally(tally);
+      this.tallies.delete(sid);
+    }
+    this.loaded.delete(sid);
+    this.userIds.delete(sid);
+    p.signedIn = false;
+    p.boxityId = "";
+
+    let identity: Identity | null = null;
+    if (claimed) {
+      try {
+        identity = await verifyToken(token);
+      } catch (err) {
+        console.warn("[WorldRoom] token verify failed", err);
+      }
+      if (this.claims.get(sid) !== claim || this.state.players.get(sid) !== p) return; // moved on
+      if (!identity) {
+        this.claims.delete(sid); // let a later identify try again
+        return void client.send("serverError", {});
+      }
+      if (identity.username) p.username = sanitizeName(identity.username);
+      if (sanitizePfp(identity.pfp)) p.pfp = identity.pfp;
+      // Evict any OTHER live session on this account, so one account never has two racing Mongo
+      // writers (a crashed tab lingers up to RECONNECT_SECONDS via allowReconnection in onLeave).
+      for (const [other, uid] of this.userIds) {
+        if (other === sid || uid !== identity.id) continue;
+        const stale = this.clients.find((c) => c.sessionId === other);
+        this.forgetSession(other);
         if (stale) {
           try {
+            stale.send("replaced", {}); // so it stops instead of reconnecting and evicting this one
             stale.leave(CloseCode.CONSENTED);
           } catch {
             // Already gone -- nothing to clean up.
           }
         }
       }
-      this.userIds.set(client.sessionId, userId);
-    } else {
-      // No identity: stop persisting for this connection. (The client flushes a final
-      // saveProgress under the OLD id before sending `identify`.)
-      this.userIds.delete(client.sessionId);
+      this.userIds.set(sid, identity.id);
+      p.signedIn = true;
+      p.boxityId = identity.id;
     }
+    await this.loadProgress(client, identity, p, claim);
+  }
 
-    void this.loadProgress(client, userId, p);
+  // A guest save from this browser (Boxity's `carriedFrom`) becomes the new account's, once.
+  private async carryOver(userId: string, from: string): Promise<PlayerDoc | null> {
+    const players = getPlayers()!;
+    const guest = await players.findOne({ _id: from });
+    if (!guest || !hasProgress(guest)) return null;
+    const taken = await players.updateOne({ _id: from, carriedTo: null }, { $set: { carriedTo: userId } });
+    if (!taken.modifiedCount) return null;
+    const { _id, carriedTo, version, ...progress } = guest;
+    await players.updateOne({ _id: userId }, { $set: progress, $setOnInsert: { version: 1 } }, { upsert: true });
+    return players.findOne({ _id: userId });
   }
 
   // Sends the saved doc to just this client so it can hydrate its state ("progress"), or
   // "noProgress" when there is nothing to load (new account, guest, or Mongo unset). A failed read
   // sends "serverError" and keeps saving off, so a save that could not be read is never overwritten.
-  private async loadProgress(client: Client, userId: string, p: PlayerState) {
+  private async loadProgress(client: Client, identity: Identity | null, p: PlayerState, claim: { id: string; seq: number }) {
+    const sid = client.sessionId;
+    const userId = identity?.id ?? "";
     const players = getPlayers();
     let doc: PlayerDoc | null = null;
     if (userId && players) {
       try {
         doc = await players.findOne({ _id: userId });
+        if ((!doc || !hasProgress(doc)) && identity!.carriedFrom.length) {
+          doc = (await this.carryOver(userId, identity!.carriedFrom[0])) ?? doc;
+        }
       } catch (err) {
         console.warn("[WorldRoom] loadProgress failed", err);
+        this.claims.delete(sid);
         client.send("serverError", {});
         return;
       }
     }
     // The player may have left, or switched identity again, while the read was in flight.
-    if (this.state.players.get(client.sessionId) !== p || (this.userIds.get(client.sessionId) ?? "") !== userId) return;
+    if (this.state.players.get(sid) !== p || this.claims.get(sid) !== claim) return;
 
-    this.loaded.add(client.sessionId);
+    this.loaded.add(sid);
     const now = Date.now();
-    const spin = spinStateFrom(doc, now);
-    this.spinStates.set(client.sessionId, spin);
-    if (!doc) client.send("noProgress", { serverTime: now });
-    else client.send("progress", { ...(sanitizeProgress(doc) ?? {}), serverTime: now });
-    client.send("spins", this.spinView(spin, now));
+    // A document holding only server fields (daily, counters) is still a player with no progress.
+    if (!doc || !hasProgress(doc)) client.send("noProgress", { serverTime: now });
+    else client.send("progress", { ...(sanitizeProgress(doc) ?? {}), saveId: doc.saveId ?? "", serverTime: now });
 
     // Daily Reward: today's day unlocks on join (server clock), then the client gets the calendar.
     const daily = readDaily(doc);
-    this.dailies.set(client.sessionId, daily);
-    if (rollDaily(daily)) await this.saveDaily(client.sessionId, daily);
-    if (this.dailies.get(client.sessionId) === daily) client.send("daily", dailyView(daily));
+    this.dailies.set(sid, daily);
+    if (rollDaily(daily)) await this.saveDaily(sid, daily);
+    if (this.dailies.get(sid) === daily) client.send("daily", dailyView(daily));
     void this.sendLeaderboard(client);
+
+    if (!userId || this.claims.get(sid) !== claim) return;
+    if (doc) queueScores(userId, doc);
+    const tally: Tally = {
+      userId,
+      serverSeconds: doc?.serverSeconds ?? 0,
+      dailyTotal: doc?.dailyTotal ?? 0,
+      adsWatched: doc?.adsWatched ?? 0,
+      loyal: !!doc?.dailyClaimed?.includes(DAILY_DAYS - 1),
+      since: now,
+    };
+    this.tallies.set(sid, tally);
+    if (await loadBadges(userId)) await this.saveTally(tally);
   }
 }

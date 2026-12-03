@@ -42,6 +42,8 @@ export function fakePlayers(seed: PlayerDoc[] = []) {
     },
     async updateOne(filter: { _id: string }, update: any, options: any) {
       const existing = docs.get(filter._id);
+      const { _id, ...where } = filter as any;
+      if (existing && Object.keys(where).some((k) => (existing as any)[k] != null)) return { modifiedCount: 0 };
       if (!existing && !options?.upsert) return { modifiedCount: 0 };
       const next: any = { ...(existing ?? { _id: filter._id, ...(update.$setOnInsert ?? {}) }), ...(update.$set ?? {}) };
       for (const [k, v] of Object.entries(update.$max ?? {})) next[k] = Math.max(next[k] ?? -Infinity, v as number);

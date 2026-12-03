@@ -7,6 +7,7 @@ import { __setPlayersForTest } from "../src/db.js";
 import { DAILY_DAYS } from "../src/constants.js";
 import { claimDaily, readDaily, rollDaily, utcDay } from "../src/daily.js";
 import { fakePlayers, sleep } from "./fakePlayers.js";
+import { signedIn } from "./fakeBoxity.js";
 import { testServer } from "./server.js";
 
 describe("daily reward rules", () => {
@@ -47,7 +48,7 @@ describe("daily reward room", () => {
     const fake = fakePlayers([{ _id: "d1", dailyDay: 1, dailyLast: today - 1, dailyClaimed: [0], version: 1, updatedAt: new Date() }]);
     __setPlayersForTest(fake);
     const room = await colyseus.createRoom<WorldState>("world", {});
-    const c = await colyseus.connectTo(room, { userId: "d1" });
+    const c = await colyseus.connectTo(room, { ...signedIn("d1") });
     let daily: any = null;
     const results: any[] = [];
     c.onMessage("progress", () => {});

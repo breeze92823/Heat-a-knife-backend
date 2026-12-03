@@ -17,14 +17,14 @@ describe("presence", () => {
     const a = await colyseus.connectTo(room, {
       userId: "guest-a",
       pose: { x: 3, y: 0.5, z: -12, yaw: Math.PI, speed: 4 },
-      loadout: { boat: "canoe", engine: "ladder-3", trail: "red", partner: "", pets: [{ kind: "dog", tier: 0 }], world: "city" },
+      loadout: { knife: "chef", trail: "red", pets: ["emberfox"] },
       avatar: '{"equipped":{}}',
     });
     await sleep(50);
     const p = room.state.players.get(a.sessionId)!;
     assert.deepStrictEqual([p.x, p.y, p.z, p.speed], [3, 0.5, -12, 4]);
     assert.ok(Math.abs(Math.abs(p.yaw) - Math.PI) < 1e-5);
-    assert.deepStrictEqual([p.boat, p.engine, p.trail, p.partner, p.pets, p.world], ["canoe", "ladder-3", "red", "", "dog:0", "city"]);
+    assert.deepStrictEqual([p.knife, p.trail, p.pets], ["chef", "red", "emberfox"]);
     assert.strictEqual(p.avatar, '{"equipped":{}}');
   });
 
@@ -34,25 +34,25 @@ describe("presence", () => {
     const b = await colyseus.connectTo(room, { userId: "guest-b" });
     await sleep(50);
     a.send("pose", { x: 1e9, y: "high", z: -1e12, yaw: 7, speed: -3 });
-    const pets = Array.from({ length: 20 }, () => ({ kind: "cat", tier: 1 }));
-    a.send("loadout", { boat: "Bad Id!", engine: "basic", trail: "", partner: "jester", pets: [...pets, { kind: "x", tier: 99 }], world: "Bad World!" });
+    const pets = Array.from({ length: 20 }, () => "chilicat");
+    a.send("loadout", { knife: "Bad Id!", trail: "white", pets: ["bad id", ...pets] });
+    a.send("emote", { id: "000000000000000000000e01" });
     a.send("setAvatar", { avatar: "x".repeat(AVATAR_MAX_LEN + 1) });
     await sleep(100);
     const p = room.state.players.get(a.sessionId)!;
-    assert.strictEqual(p.x, POSE_BOUNDS.xy);
+    assert.strictEqual(p.x, POSE_BOUNDS.xyz);
     assert.strictEqual(p.y, 0, "a non-number is ignored");
-    assert.strictEqual(p.z, -POSE_BOUNDS.z);
+    assert.strictEqual(p.z, -POSE_BOUNDS.xyz);
     assert.ok(Math.abs(p.yaw - Math.atan2(Math.sin(7), Math.cos(7))) < 1e-5, "yaw wrapped to -PI..PI");
     assert.strictEqual(p.speed, 0);
-    assert.strictEqual(p.boat, "", "a malformed id is ignored");
-    assert.strictEqual(p.world, "", "a malformed world is ignored");
-    assert.deepStrictEqual([p.engine, p.partner], ["basic", "jester"]);
-    assert.strictEqual(p.pets.split(",").length, PRESENCE_PETS_MAX);
+    assert.strictEqual(p.knife, "", "a malformed id is ignored");
+    assert.strictEqual(p.trail, "white");
+    assert.deepStrictEqual([p.emote, p.emoteSeq], ["000000000000000000000e01", 1]);
     assert.strictEqual(p.avatar, "", "an oversized look is ignored");
 
     // b's synced copy of the roster sees a's presence.
     const seen = (b.state as any).players.get(a.sessionId);
-    assert.strictEqual(seen.engine, "basic");
-    assert.strictEqual(seen.x, POSE_BOUNDS.xy);
+    assert.strictEqual(seen.trail, "white");
+    assert.strictEqual(seen.x, POSE_BOUNDS.xyz);
   });
 });
